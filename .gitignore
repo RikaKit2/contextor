@@ -1,2 +1,6 @@
 /target
+target/
+result
+*.tar.gz
+*.sha256
 *.md

@@ -41,6 +41,29 @@ impl Speaker {
     }
 }
 
+/// Kind of thinking tag boundary to search for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TagKind {
+    Open,
+    Close,
+}
+
+impl TagKind {
+    fn prefixes(self) -> [&'static str; 3] {
+        match self {
+            TagKind::Open => ["<thinking", "<think", "<thought"],
+            TagKind::Close => ["</thinking", "</think", "</thought"],
+        }
+    }
+
+    fn is_delimiter(self, ch: char) -> bool {
+        match self {
+            TagKind::Open => ch.is_whitespace() || ch == '/',
+            TagKind::Close => ch.is_whitespace(),
+        }
+    }
+}
+
 /// True for a line that opens a tool block we want to strip.
 ///
 /// Recognized opening marker is a tool-call line:
@@ -49,78 +72,42 @@ fn is_tool_block_start(line: &str) -> bool {
     line.trim_start().starts_with("**Tool Call")
 }
 
-/// Finds the earliest opening thinking tag (`<thinking>`, `<think>`, `<thought>`).
-fn find_tag_open(s: &str) -> Option<(usize, usize)> {
-    let lower = s.to_ascii_lowercase();
-    let tags = ["<thinking", "<think", "<thought"];
-    let mut best: Option<(usize, usize)> = None;
-
-    for tag in &tags {
-        let mut search_from = 0;
-        while let Some(start) = lower[search_from..].find(tag) {
-            let abs_start = search_from + start;
-            let after_tag_name = abs_start + tag.len();
-            if after_tag_name <= s.len() {
-                let next_char = s[after_tag_name..].chars().next();
-                match next_char {
-                    Some('>') => {
-                        let end = after_tag_name + 1;
-                        if best.map_or(true, |(b_start, _)| abs_start < b_start) {
-                            best = Some((abs_start, end));
-                        }
-                    }
-                    Some(c) if c.is_whitespace() || c == '/' => {
-                        if let Some(gt_pos) = s[after_tag_name..].find('>') {
-                            let end = after_tag_name + gt_pos + 1;
-                            if best.map_or(true, |(b_start, _)| abs_start < b_start) {
-                                best = Some((abs_start, end));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            search_from = abs_start + 1;
-        }
+/// Parses the closing `>` of a thinking tag starting right after its prefix.
+fn parse_tag_end(s: &str, after_tag_name: usize, kind: TagKind) -> Option<usize> {
+    let rest = s.get(after_tag_name..)?;
+    match rest.chars().next()? {
+        '>' => Some(after_tag_name + 1),
+        ch if kind.is_delimiter(ch) => rest.find('>').map(|gt_pos| after_tag_name + gt_pos + 1),
+        _ => None,
     }
-    best
 }
 
-/// Finds the earliest closing thinking tag (`</thinking>`, `</think>`, `</thought>`).
-fn find_tag_close(s: &str) -> Option<(usize, usize)> {
-    let lower = s.to_ascii_lowercase();
-    let tags = ["</thinking", "</think", "</thought"];
-    let mut best: Option<(usize, usize)> = None;
-
-    for tag in &tags {
-        let mut search_from = 0;
-        while let Some(start) = lower[search_from..].find(tag) {
-            let abs_start = search_from + start;
-            let after_tag_name = abs_start + tag.len();
-            if after_tag_name <= s.len() {
-                let next_char = s[after_tag_name..].chars().next();
-                match next_char {
-                    Some('>') => {
-                        let end = after_tag_name + 1;
-                        if best.map_or(true, |(b_start, _)| abs_start < b_start) {
-                            best = Some((abs_start, end));
-                        }
-                    }
-                    Some(c) if c.is_whitespace() => {
-                        if let Some(gt_pos) = s[after_tag_name..].find('>') {
-                            let end = after_tag_name + gt_pos + 1;
-                            if best.map_or(true, |(b_start, _)| abs_start < b_start) {
-                                best = Some((abs_start, end));
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            search_from = abs_start + 1;
+/// Finds the earliest occurrence of a specific thinking tag prefix.
+fn find_tag_for_prefix(
+    s: &str,
+    lower: &str,
+    prefix: &str,
+    kind: TagKind,
+) -> Option<(usize, usize)> {
+    let mut search_from = 0;
+    loop {
+        let rel_start = lower.get(search_from..)?.find(prefix)?;
+        let abs_start = search_from + rel_start;
+        let after_tag_name = abs_start + prefix.len();
+        match parse_tag_end(s, after_tag_name, kind) {
+            Some(end) => return Some((abs_start, end)),
+            None => search_from = abs_start + 1,
         }
     }
-    best
+}
+
+/// Finds the earliest opening or closing thinking tag.
+fn find_tag(s: &str, kind: TagKind) -> Option<(usize, usize)> {
+    let lower = s.to_ascii_lowercase();
+    kind.prefixes()
+        .into_iter()
+        .filter_map(|prefix| find_tag_for_prefix(s, &lower, prefix, kind))
+        .min_by_key(|(start, _)| *start)
 }
 
 /// Removes thinking tags and their enclosed content from a line.
@@ -132,22 +119,25 @@ fn strip_thinking_from_line(line: &str, mut in_thinking: bool) -> (String, bool,
 
     while cursor < line.len() {
         let slice = &line[cursor..];
-        if in_thinking {
-            if let Some((_, c_end)) = find_tag_close(slice) {
-                cursor += c_end;
-                in_thinking = false;
-            } else {
-                cursor = line.len();
-            }
-        } else {
-            if let Some((o_start, o_end)) = find_tag_open(slice) {
-                result.push_str(&slice[..o_start]);
-                cursor += o_end;
-                in_thinking = true;
-            } else {
-                result.push_str(slice);
-                cursor = line.len();
-            }
+        match in_thinking {
+            true => match find_tag(slice, TagKind::Close) {
+                Some((_, c_end)) => {
+                    cursor += c_end;
+                    in_thinking = false;
+                }
+                None => cursor = line.len(),
+            },
+            false => match find_tag(slice, TagKind::Open) {
+                Some((o_start, o_end)) => {
+                    result.push_str(&slice[..o_start]);
+                    cursor += o_end;
+                    in_thinking = true;
+                }
+                None => {
+                    result.push_str(slice);
+                    cursor = line.len();
+                }
+            },
         }
     }
 
@@ -191,59 +181,74 @@ pub fn strip_tool_blocks(markdown: &str) -> String {
     let headings = heading_positions(markdown);
     let lines: Vec<&str> = markdown.lines().collect();
 
-    if headings.is_empty() {
+    match headings.is_empty() {
         // No turn boundaries: a tool block runs to the end of the document.
-        return strip_tool_blocks_in_range(&lines, 0, lines.len(), true);
+        true => strip_tool_blocks_in_range(&lines, 0, lines.len(), true),
+        false => {
+            let mut out = strip_segmented_turns(&lines, &headings, markdown.len());
+            append_trailing_newline(&mut out, markdown);
+            out
+        }
     }
+}
 
-    // Build segments: every region between two consecutive indices from
-    // {0, headings[0], headings[1], ... , lines.len()}.
+/// Processes speaker-delimited turn segments across `lines`.
+fn strip_segmented_turns(lines: &[&str], headings: &[usize], capacity: usize) -> String {
     let mut boundaries = vec![0usize];
     boundaries.extend(headings.iter().copied());
     boundaries.push(lines.len());
 
-    let mut out = String::with_capacity(markdown.len());
-
-    for w in boundaries.windows(2) {
-        let seg_start = w[0];
-        let seg_end = w[1];
-
-        if seg_start == seg_end {
-            // Empty segment (two headings in a row): nothing to emit.
-            continue;
-        }
-
-        let is_heading_segment = Speaker::from_heading(lines[seg_start]).is_some();
-
-        if is_heading_segment {
-            let body = strip_tool_blocks_in_range(&lines, seg_start + 1, seg_end, true);
-            // Only emit heading if the cleaned body has content
-            if !body.trim().is_empty() {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(lines[seg_start]);
-                out.push('\n');
-                out.push_str(&body);
-            }
-        } else {
-            // Pre-heading lead-in: just the cleaned text (no heading to keep).
-            let body = strip_tool_blocks_in_range(&lines, seg_start, seg_end, true);
-            if !body.trim().is_empty() {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(&body);
-            }
-        }
+    let mut out = String::with_capacity(capacity);
+    for window in boundaries.windows(2) {
+        emit_segment(&mut out, lines, window[0], window[1]);
     }
-
-    // Preserve the original trailing newline, if any.
-    if markdown.ends_with('\n') && !out.ends_with('\n') && !out.is_empty() {
-        out.push('\n');
-    }
-
     out
+}
+
+/// Cleans and appends a single segment `[seg_start..seg_end)` if non-empty.
+fn emit_segment(out: &mut String, lines: &[&str], seg_start: usize, seg_end: usize) {
+    match seg_start == seg_end {
+        true => return,
+        false => {}
+    }
+
+    match Speaker::from_heading(lines[seg_start]) {
+        Some(_) => {
+            let body = strip_tool_blocks_in_range(lines, seg_start + 1, seg_end, true);
+            match body.trim().is_empty() {
+                true => {}
+                false => {
+                    append_non_empty(out, lines[seg_start]);
+                    out.push('\n');
+                    out.push_str(&body);
+                }
+            }
+        }
+        None => {
+            let body = strip_tool_blocks_in_range(lines, seg_start, seg_end, true);
+            match body.trim().is_empty() {
+                true => {}
+                false => append_non_empty(out, &body),
+            }
+        }
+    }
+}
+
+/// Appends `text` to `out`, inserting a separating newline if `out` is non-empty.
+fn append_non_empty(out: &mut String, text: &str) {
+    match out.is_empty() {
+        true => {}
+        false => out.push('\n'),
+    }
+    out.push_str(text);
+}
+
+/// Preserves the original trailing newline when `out` has content.
+fn append_trailing_newline(out: &mut String, original: &str) {
+    match original.ends_with('\n') && !out.ends_with('\n') && !out.is_empty() {
+        true => out.push('\n'),
+        false => {}
+    }
 }
 
 /// Strips tool and thinking blocks from `lines[from..to)`.
@@ -259,47 +264,61 @@ fn strip_tool_blocks_in_range(
 
     while i < to {
         let line = lines[i];
-
-        if is_tool_block_start(line) {
-            // Drop the entire tool block.
-            i += 1;
-            while i < to {
-                if stop_at_heading && Speaker::from_heading(lines[i]).is_some() {
-                    break; // next turn starts here; stop stripping
-                }
-                if !stop_at_heading && lines[i].trim().is_empty() {
-                    break; // no headings: a blank line ends the block
+        match is_tool_block_start(line) {
+            true => {
+                i = skip_tool_block(lines, i + 1, to, stop_at_heading);
+            }
+            false => {
+                let (cleaned, next_in_thinking, dropped) =
+                    strip_thinking_from_line(line, in_thinking);
+                in_thinking = next_in_thinking;
+                match dropped {
+                    true => {}
+                    false => kept.push(cleaned),
                 }
                 i += 1;
             }
-            continue;
         }
-
-        let (cleaned, next_in_thinking, dropped) = strip_thinking_from_line(line, in_thinking);
-        in_thinking = next_in_thinking;
-
-        if !dropped {
-            kept.push(cleaned);
-        }
-
-        i += 1;
     }
 
-    // Collapse runs of blank lines that may have formed where a block was
-    // removed, but preserve a single blank line of separation when present.
+    join_collapsing_blank_lines(&kept)
+}
+
+/// Advances past a tool block until the next boundary or `to`.
+fn skip_tool_block(lines: &[&str], mut idx: usize, to: usize, stop_at_heading: bool) -> usize {
+    while idx < to {
+        let should_stop = match stop_at_heading {
+            true => Speaker::from_heading(lines[idx]).is_some(),
+            false => lines[idx].trim().is_empty(),
+        };
+        match should_stop {
+            true => break,
+            false => idx += 1,
+        }
+    }
+    idx
+}
+
+/// Joins kept lines while collapsing consecutive blank lines into one.
+fn join_collapsing_blank_lines(kept: &[String]) -> String {
     let mut out = String::new();
     let mut prev_blank = false;
-    for (idx, l) in kept.iter().enumerate() {
-        let blank = l.trim().is_empty();
-        if blank && prev_blank {
-            prev_blank = true;
-            continue;
+
+    for (idx, line) in kept.iter().enumerate() {
+        let blank = line.trim().is_empty();
+        match (blank, prev_blank) {
+            (true, true) => {
+                prev_blank = true;
+            }
+            _ => {
+                match idx > 0 {
+                    true => out.push('\n'),
+                    false => {}
+                }
+                out.push_str(line);
+                prev_blank = blank;
+            }
         }
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(l);
-        prev_blank = blank;
     }
 
     out
