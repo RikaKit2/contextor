@@ -1,9 +1,8 @@
 [target.x86_64-unknown-linux-gnu]
 linker = "clang"
 # WHY: Omit -C target-cpu=native so GitHub Releases binaries stay portable across x86-64 CPUs.
-# WHY: NixOS lldb lacks LLVM_ENABLE_ZSTD; zlib:1 stays compact and works with lldb, ld.bfd, and mold.
+# WHY: Omit --compress-debug-sections=zlib:1 because Ubuntu's older mold rejects the :1 suffix.
 rustflags = [
   "-C", "link-arg=-fuse-ld=mold",
-  "-C", "link-arg=-Wl,--compress-debug-sections=zlib:1",
   "-Zshare-generics=y",
 ]
