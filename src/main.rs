@@ -1,286 +1,149 @@
-use contextor::strip_tool_blocks;
-use std::env;
+use anyhow::{Context, Result};
+use clap::{Parser, ValueEnum};
+use contextor::{ContextorError, InputFormat, OutputOptions, ProcessResult, process_content};
 use std::ffi::OsStr;
-use std::fmt;
 use std::fs;
 use std::io::{self, BufRead, ErrorKind::UnexpectedEof, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-/// Режимы работы утилиты contextor.
-enum RunConfig {
-    /// Вывод справки об использовании.
-    Help,
-    /// Интерактивный опрос путей через терминал.
+/// CLI format selector mapped onto library `InputFormat`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum FormatArg {
+    #[default]
+    Auto,
+    Markdown,
+    Omp,
+    #[value(name = "ai-studio")]
+    AiStudio,
+}
+
+impl From<FormatArg> for InputFormat {
+    fn from(arg: FormatArg) -> Self {
+        match arg {
+            FormatArg::Auto => InputFormat::Auto,
+            FormatArg::Markdown => InputFormat::Markdown,
+            FormatArg::Omp => InputFormat::Omp,
+            FormatArg::AiStudio => InputFormat::AiStudio,
+        }
+    }
+}
+
+/// Unified CLI arguments compatible with classic `contextor`, `contextor_omp`, and `ai_studio_contextor`.
+#[derive(Debug, Parser)]
+#[command(
+    name = "contextor",
+    version,
+    about = "Extracts clean conversation context from Markdown transcripts, OMP dumps, and Google AI Studio JSON",
+    long_about = "Auto-detects and cleans Markdown transcripts, OMP (oh-my-pi) chat dumps, and Google AI Studio JSON exports. Grounding web link lists from AI Studio are always omitted."
+)]
+struct Cli {
+    /// Input file path (use '-' for stdin; omit in a terminal for interactive mode)
+    #[arg(value_name = "INPUT")]
+    input: Option<PathBuf>,
+
+    /// Output file or directory path (defaults to stdout)
+    #[arg(value_name = "OUTPUT")]
+    output: Option<PathBuf>,
+
+    /// Input file path (alternative to positional argument)
+    #[arg(short = 'i', long = "input", value_name = "FILE")]
+    input_flag: Option<PathBuf>,
+
+    /// Output file or directory path (alternative to positional argument)
+    #[arg(short = 'o', long = "output", value_name = "PATH")]
+    output_flag: Option<PathBuf>,
+
+    /// Force input format instead of auto-detection
+    #[arg(short = 'f', long = "format", value_enum, default_value_t = FormatArg::Auto)]
+    format: FormatArg,
+
+    /// Strip timestamps and metadata from OMP role headers
+    #[arg(short = 's', long = "strip-timestamps")]
+    strip_timestamps: bool,
+
+    /// Merge consecutive messages from the same speaker (OMP)
+    #[arg(short = 'm', long = "merge-consecutive")]
+    merge_consecutive: bool,
+
+    /// Omit role headers completely
+    #[arg(long = "no-headers")]
+    no_headers: bool,
+
+    /// Print extraction summary statistics to stderr
+    #[arg(short = 'v', long = "verbose")]
+    verbose: bool,
+}
+
+/// Execution mode resolved from parsed CLI arguments.
+enum RunMode {
     Interactive,
-    /// Обработка конкретного входного файла с сохранением в выходной файл.
-    FileToFile { input: PathBuf, output: PathBuf },
-    /// Обработка входного файла с выводом в stdout.
-    FileToStdout { input: PathBuf },
-    /// Чтение из stdin и вывод в stdout (конвейерный режим).
     Pipe,
+    FileToStdout { input: PathBuf },
+    FileToFile { input: PathBuf, output: PathBuf },
 }
 
-/// Ошибки валидации входного markdown-файла.
-#[derive(Debug)]
-enum ValidationError {
-    Empty,
-    NotFound(PathBuf),
-    NotAFile(PathBuf),
-    InvalidExtension(PathBuf),
+fn is_stdin_marker(path: &Path) -> bool {
+    path.as_os_str() == OsStr::new("-")
 }
 
-impl fmt::Display for ValidationError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ValidationError::Empty => write!(f, "путь не может быть пустым"),
-            ValidationError::NotFound(p) => write!(f, "файл не найден: {}", p.display()),
-            ValidationError::NotAFile(p) => {
-                write!(
-                    f,
-                    "указанный путь не является файлом (возможно, это директория): {}",
-                    p.display()
-                )
-            }
-            ValidationError::InvalidExtension(p) => {
-                write!(
-                    f,
-                    "файл должен иметь расширение .md или .markdown (указан: {})",
-                    p.display()
-                )
-            }
-        }
-    }
-}
-
-fn main() -> ExitCode {
-    let args: Vec<String> = env::args().collect();
-
-    let config = match parse_cli_config(&args) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            eprintln!("Ошибка: {err}");
-            print_help();
-            return ExitCode::FAILURE;
-        }
-    };
-
-    match execute(config) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(err) => {
-            eprintln!("Ошибка: {err}");
-            ExitCode::FAILURE
-        }
-    }
-}
-
-/// Разбор аргументов командной строки.
-fn parse_cli_config(args: &[String]) -> Result<RunConfig, String> {
-    let mut input_path: Option<PathBuf> = None;
-    let mut output_target: Option<PathBuf> = None;
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-h" | "--help" => return Ok(RunConfig::Help),
-            "-o" | "--output" => {
-                let flag = args[i].as_str();
-                i += 1;
-                match args.get(i) {
-                    Some(val) => output_target = Some(PathBuf::from(val)),
-                    None => return Err(format!("пропущено значение для флага {flag}")),
+fn resolve_run_mode(input: Option<PathBuf>, output: Option<PathBuf>) -> Result<RunMode> {
+    match (input, output) {
+        (Some(path), output_opt) => match is_stdin_marker(&path) {
+            true => match output_opt {
+                Some(_) => Err(anyhow::anyhow!(
+                    "cannot combine stdin '-' with an output path"
+                )),
+                None => Ok(RunMode::Pipe),
+            },
+            false => {
+                validate_input_file(&path)?;
+                match output_opt {
+                    Some(target) => Ok(RunMode::FileToFile {
+                        output: resolve_output_path(&path, &target),
+                        input: path,
+                    }),
+                    None => Ok(RunMode::FileToStdout { input: path }),
                 }
             }
-            other if other.starts_with('-') && other.len() > 1 => {
-                return Err(format!("неизвестный флаг '{other}'"));
-            }
-            path => match input_path.is_some() {
-                true => return Err("передано несколько входных путей".to_string()),
-                false => input_path = Some(PathBuf::from(path)),
-            },
-        }
-        i += 1;
-    }
-
-    resolve_run_config(input_path, output_target)
-}
-
-/// Определение итогового режима работы по разобранным аргументам.
-fn resolve_run_config(
-    input_path: Option<PathBuf>,
-    output_target: Option<PathBuf>,
-) -> Result<RunConfig, String> {
-    match (input_path, output_target) {
-        (Some(input), Some(output_target)) => {
-            validate_markdown_file(&input).map_err(|e| e.to_string())?;
-            let output = resolve_output_path(&input, &output_target);
-            Ok(RunConfig::FileToFile { input, output })
-        }
-        (Some(input), None) => {
-            validate_markdown_file(&input).map_err(|e| e.to_string())?;
-            Ok(RunConfig::FileToStdout { input })
-        }
-        (None, Some(_)) => Err("флаг -o (--output) требует указания входного файла".to_string()),
+        },
+        (None, Some(_)) => Err(anyhow::anyhow!(
+            "flag -o (--output) requires an input file path"
+        )),
         (None, None) => match io::stdin().is_terminal() {
-            true => Ok(RunConfig::Interactive),
-            false => Ok(RunConfig::Pipe),
+            true => Ok(RunMode::Interactive),
+            false => Ok(RunMode::Pipe),
         },
     }
 }
 
-/// Выполнение задачи в соответствии с выбранной конфигурацией.
-fn execute(config: RunConfig) -> Result<(), String> {
-    match config {
-        RunConfig::Help => {
-            print_help();
-            Ok(())
-        }
-        RunConfig::Interactive => run_interactive(),
-        RunConfig::FileToFile { input, output } => run_file_to_file(&input, &output),
-        RunConfig::FileToStdout { input } => run_file_to_stdout(&input),
-        RunConfig::Pipe => run_pipe(),
-    }
-}
-
-/// Интерактивный режим работы с запросом путей у пользователя.
-fn run_interactive() -> Result<(), String> {
-    println!("=== Contextor: очистка markdown от tool calls и thinking блоков ===\n");
-
-    let input_path = prompt_input_file().map_err(|e| format!("ошибка ввода: {e}"))?;
-    let output_path = prompt_output_path(&input_path).map_err(|e| format!("ошибка ввода: {e}"))?;
-
-    println!("\nОбработка файла '{}'...", input_path.display());
-    run_file_to_file(&input_path, &output_path)?;
-
-    println!("Готово! Результат сохранен в: {}", output_path.display());
-    Ok(())
-}
-
-/// Чтение строки из stdin с приглашением к вводу.
-fn read_prompt_line(
-    stdin: &mut io::StdinLock<'_>,
-    stdout: &mut io::Stdout,
-    prompt: &str,
-) -> io::Result<String> {
-    print!("{prompt}");
-    stdout.flush()?;
-
-    let mut line = String::new();
-    match stdin.read_line(&mut line)? {
-        0 => Err(io::Error::new(UnexpectedEof, "Ввод прерван")),
-        _ => Ok(line),
-    }
-}
-
-/// Запрос пути к исходному .md файлу с валидацией.
-fn prompt_input_file() -> io::Result<PathBuf> {
-    let mut stdin = io::stdin().lock();
-    let mut stdout = io::stdout();
-
-    loop {
-        let line = read_prompt_line(
-            &mut stdin,
-            &mut stdout,
-            "Введите путь к целевому .md файлу: ",
-        )?;
-        let cleaned = clean_path_input(&line);
-        match cleaned.is_empty() {
-            true => {
-                println!("  [!] Путь не может быть пустым. Попробуйте снова.\n");
-            }
-            false => {
-                let path = PathBuf::from(cleaned);
-                match validate_markdown_file(&path) {
-                    Ok(()) => return Ok(path),
-                    Err(err) => println!("  [!] Ошибка: {err}. Попробуйте снова.\n"),
-                }
-            }
-        }
-    }
-}
-
-/// Формирование пути назначения по умолчанию рядом с входным файлом.
-fn default_output_target(input_path: &Path) -> PathBuf {
-    let stem = input_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("out");
-    let default_name = format!("{stem}_clean.md");
-
-    match input_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join(&default_name),
-        _ => PathBuf::from(&default_name),
-    }
-}
-
-/// Запрос пути к выходному файлу или папке.
-fn prompt_output_path(input_path: &Path) -> io::Result<PathBuf> {
-    let mut stdin = io::stdin().lock();
-    let mut stdout = io::stdout();
-    let default_target = default_output_target(input_path);
-    let prompt = format!(
-        "Введите путь к выходному файлу или папке [по умолчанию: {}]: ",
-        default_target.display()
-    );
-
-    let line = read_prompt_line(&mut stdin, &mut stdout, &prompt)?;
-    let cleaned = clean_path_input(&line);
-    match cleaned.is_empty() {
-        true => Ok(default_target),
-        false => Ok(resolve_output_path(input_path, Path::new(cleaned))),
-    }
-}
-
-/// Очистка строки ввода от лишних пробелов и кавычек.
-fn clean_path_input(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    let unquoted = trimmed
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| {
-            trimmed
-                .strip_prefix('\'')
-                .and_then(|s| s.strip_suffix('\''))
-        });
-
-    match unquoted {
-        Some(inner) => inner.trim(),
-        None => trimmed,
-    }
-}
-
-/// Валидация существования, типа и расширения markdown-файла.
-fn validate_markdown_file(path: &Path) -> Result<(), ValidationError> {
+fn validate_input_file(path: &Path) -> std::result::Result<(), ContextorError> {
     match path.as_os_str().is_empty() {
-        true => return Err(ValidationError::Empty),
-        false => {}
-    }
-    match path.exists() {
-        false => return Err(ValidationError::NotFound(path.to_path_buf())),
-        true => {}
-    }
-    match path.is_file() {
-        false => return Err(ValidationError::NotAFile(path.to_path_buf())),
-        true => {}
-    }
-
-    let is_markdown = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"));
-
-    match is_markdown {
-        true => Ok(()),
-        false => Err(ValidationError::InvalidExtension(path.to_path_buf())),
+        true => Err(ContextorError::EmptyPath),
+        false => match path.exists() {
+            false => Err(ContextorError::FileNotFound(path.to_path_buf())),
+            true => match path.is_file() {
+                false => Err(ContextorError::NotAFile(path.to_path_buf())),
+                true => match has_supported_extension(path) {
+                    true => Ok(()),
+                    false => Err(ContextorError::InvalidExtension(path.to_path_buf())),
+                },
+            },
+        },
     }
 }
 
-/// Разрешение выходного пути: если передан путь к директории (существующей или со слэшем),
-/// сохраняет файл с именем исходного файла внутри этой директории.
+fn has_supported_extension(path: &Path) -> bool {
+    path.extension().and_then(OsStr::to_str).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("md")
+            || ext.eq_ignore_ascii_case("markdown")
+            || ext.eq_ignore_ascii_case("json")
+    })
+}
+
 fn resolve_output_path(input_path: &Path, output_target: &Path) -> PathBuf {
     let target_str = output_target.to_string_lossy();
     let is_dir = output_target.is_dir() || target_str.ends_with('/') || target_str.ends_with('\\');
-
     match is_dir {
         true => {
             let file_name = input_path
@@ -292,67 +155,200 @@ fn resolve_output_path(input_path: &Path, output_target: &Path) -> PathBuf {
     }
 }
 
-/// Создание родительской директории для выходного файла при необходимости.
-fn ensure_parent_dir(output_path: &Path) -> Result<(), String> {
-    match output_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() && !parent.exists() => {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("не удалось создать директорию '{}': {e}", parent.display()))
-        }
-        _ => Ok(()),
+fn default_output_target(input_path: &Path) -> PathBuf {
+    let stem = input_path
+        .file_stem()
+        .and_then(OsStr::to_str)
+        .unwrap_or("out");
+    let default_name = format!("{stem}_clean.md");
+    match input_path.parent() {
+        Some(parent) => match parent.as_os_str().is_empty() {
+            true => PathBuf::from(&default_name),
+            false => parent.join(&default_name),
+        },
+        None => PathBuf::from(&default_name),
     }
 }
 
-/// Запись очищенного текста в stdout.
-fn write_to_stdout(content: &str) -> Result<(), String> {
+fn ensure_parent_dir(output_path: &Path) -> Result<()> {
+    match output_path.parent() {
+        Some(parent) => match !parent.as_os_str().is_empty() && !parent.exists() {
+            true => fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory '{}'", parent.display())),
+            false => Ok(()),
+        },
+        None => Ok(()),
+    }
+}
+
+fn clean_path_input(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+        });
+    match unquoted {
+        Some(inner) => inner.trim(),
+        None => trimmed,
+    }
+}
+
+fn read_prompt_line(
+    stdin: &mut io::StdinLock<'_>,
+    stdout: &mut io::Stdout,
+    prompt: &str,
+) -> io::Result<String> {
+    print!("{prompt}");
+    stdout.flush()?;
+    let mut line = String::new();
+    match stdin.read_line(&mut line)? {
+        0 => Err(io::Error::new(UnexpectedEof, "input interrupted")),
+        _ => Ok(line),
+    }
+}
+
+fn prompt_input_file() -> io::Result<PathBuf> {
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout();
+    let mut selected: Option<PathBuf> = None;
+
+    while selected.is_none() {
+        let line = read_prompt_line(
+            &mut stdin,
+            &mut stdout,
+            "Введите путь к входному файлу (.md / .markdown / .json): ",
+        )?;
+        let cleaned = clean_path_input(&line);
+        match cleaned.is_empty() {
+            true => println!("  [!] Путь не может быть пустым. Попробуйте снова.\n"),
+            false => {
+                let candidate = PathBuf::from(cleaned);
+                match validate_input_file(&candidate) {
+                    Ok(()) => selected = Some(candidate),
+                    Err(err) => println!("  [!] Ошибка: {err}. Попробуйте снова.\n"),
+                }
+            }
+        }
+    }
+
+    Ok(selected.expect("loop exits only when a valid path is chosen"))
+}
+
+fn prompt_output_path(input_path: &Path) -> io::Result<PathBuf> {
+    let mut stdin = io::stdin().lock();
+    let mut stdout = io::stdout();
+    let default_target = default_output_target(input_path);
+    let prompt = format!(
+        "Введите путь к выходному файлу или папке [по умолчанию: {}]: ",
+        default_target.display()
+    );
+    let line = read_prompt_line(&mut stdin, &mut stdout, &prompt)?;
+    let cleaned = clean_path_input(&line);
+    match cleaned.is_empty() {
+        true => Ok(default_target),
+        false => Ok(resolve_output_path(input_path, Path::new(cleaned))),
+    }
+}
+
+fn write_to_stdout(content: &str) -> Result<()> {
     let mut stdout = io::stdout().lock();
     stdout
         .write_all(content.as_bytes())
-        .map_err(|e| format!("ошибка записи в stdout: {e}"))
+        .context("failed to write output to stdout")
 }
 
-/// Чтение входного файла, очистка и запись в выходной файл.
-fn run_file_to_file(input_path: &Path, output_path: &Path) -> Result<(), String> {
-    let content = fs::read_to_string(input_path)
-        .map_err(|e| format!("не удалось прочитать '{}': {e}", input_path.display()))?;
+fn log_stats(result: &ProcessResult, verbose: bool) {
+    match verbose {
+        false => (),
+        true => eprintln!(
+            "Format: {} | turns: {} (user: {}, assistant: {}) | bytes: {}",
+            result.stats.format,
+            result.stats.total_turns,
+            result.stats.user_turns,
+            result.stats.assistant_turns,
+            result.output.len()
+        ),
+    }
+}
 
-    let cleaned = strip_tool_blocks(&content);
+fn run_file_to_file(
+    input_path: &Path,
+    output_path: &Path,
+    options: &OutputOptions,
+    verbose: bool,
+) -> Result<()> {
+    let content = fs::read_to_string(input_path)
+        .with_context(|| format!("failed to read '{}'", input_path.display()))?;
+    let result = process_content(&content, Some(input_path), options)?;
     ensure_parent_dir(output_path)?;
-
-    fs::write(output_path, &cleaned)
-        .map_err(|e| format!("не удалось записать в '{}': {e}", output_path.display()))
+    fs::write(output_path, &result.output)
+        .with_context(|| format!("failed to write '{}'", output_path.display()))?;
+    log_stats(&result, verbose);
+    Ok(())
 }
 
-/// Чтение файла и вывод очищенного контента в stdout.
-fn run_file_to_stdout(input_path: &Path) -> Result<(), String> {
+fn run_file_to_stdout(input_path: &Path, options: &OutputOptions, verbose: bool) -> Result<()> {
     let content = fs::read_to_string(input_path)
-        .map_err(|e| format!("не удалось прочитать '{}': {e}", input_path.display()))?;
-
-    let cleaned = strip_tool_blocks(&content);
-    write_to_stdout(&cleaned)
+        .with_context(|| format!("failed to read '{}'", input_path.display()))?;
+    let result = process_content(&content, Some(input_path), options)?;
+    log_stats(&result, verbose);
+    write_to_stdout(&result.output)
 }
 
-/// Потоковая обработка из stdin в stdout.
-fn run_pipe() -> Result<(), String> {
+fn run_pipe(options: &OutputOptions, verbose: bool) -> Result<()> {
     let mut buf = String::new();
     io::stdin()
         .read_to_string(&mut buf)
-        .map_err(|e| format!("ошибка чтения из stdin: {e}"))?;
-
-    let cleaned = strip_tool_blocks(&buf);
-    write_to_stdout(&cleaned)
+        .context("failed to read from stdin")?;
+    let result = process_content(&buf, None, options)?;
+    log_stats(&result, verbose);
+    write_to_stdout(&result.output)
 }
 
-fn print_help() {
+fn run_interactive(options: &OutputOptions, verbose: bool) -> Result<()> {
     println!(
-        "\
-Использование:
-  contextor <input.md> [-o <output_file_or_dir>]
-  contextor <input.md>                     # вывод очищенного текста в stdout
-  contextor                                # интерактивный опрос (в терминале) или чтение stdin (в пайпе)
-
-Опции:
-  -o, --output <PATH>   Путь к выходному файлу или папке назначения
-  -h, --help            Показать эту справку"
+        "=== Contextor: извлечение чистого контекста (.md / OMP / Google AI Studio JSON) ===\n"
     );
+    let input_path = prompt_input_file().context("failed to read input file path")?;
+    let output_path = prompt_output_path(&input_path).context("failed to read output path")?;
+    println!("\nОбработка файла '{}'...", input_path.display());
+    run_file_to_file(&input_path, &output_path, options, verbose)?;
+    println!("Готово! Результат сохранен в: {}", output_path.display());
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let input = cli.input_flag.or(cli.input);
+    let output = cli.output_flag.or(cli.output);
+    let mode = resolve_run_mode(input, output)?;
+    let options = OutputOptions {
+        format: cli.format.into(),
+        strip_timestamps: cli.strip_timestamps,
+        merge_consecutive: cli.merge_consecutive,
+        no_headers: cli.no_headers,
+    };
+
+    match mode {
+        RunMode::Interactive => run_interactive(&options, cli.verbose),
+        RunMode::Pipe => run_pipe(&options, cli.verbose),
+        RunMode::FileToStdout { input } => run_file_to_stdout(&input, &options, cli.verbose),
+        RunMode::FileToFile { input, output } => {
+            run_file_to_file(&input, &output, &options, cli.verbose)
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("Ошибка: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
 }
